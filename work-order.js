@@ -11,12 +11,13 @@ const HIDDEN_STATUSES = new Set(["CLOSED", "Done"]);
 const JIRA_KEY_RE = /^([A-Z][A-Z0-9]+-\d+)(?:\s+(.+))?$/;
 
 let jiraCache = { at: 0, issues: [] };
+let jiraRefreshPromise = null;
 
 const woCommand = new SlashCommandBuilder()
   .setName("wo")
   .setDescription("จัดการลำดับงาน (Work Order)")
   .addSubcommand((sub) =>
-    sub.setName("list").setDescription("ดูลำดับงานปัจจุบัน")
+    sub.setName("list").setDescription("ดูลำดับงานปัจจุบันและงานรอตรวจ")
   )
   .addSubcommand((sub) =>
     sub
@@ -54,7 +55,7 @@ const woCommand = new SlashCommandBuilder()
   .addSubcommand((sub) =>
     sub
       .setName("move")
-      .setDescription("ย้ายลำดับงาน")
+      .setDescription("ย้ายลำดับงานในคิวหลัก")
       .addIntegerOption((opt) =>
         opt.setName("from").setDescription("ลำดับเดิม").setRequired(true).setMinValue(1)
       )
@@ -64,18 +65,58 @@ const woCommand = new SlashCommandBuilder()
   )
   .addSubcommand((sub) =>
     sub
+      .setName("check")
+      .setDescription("ส่งต่องานออกจากคิวไปอยู่หมวดรอตรวจ (ค่าเริ่มต้นคือลำดับ 1)")
+      .addIntegerOption((opt) =>
+        opt.setName("rank").setDescription("ลำดับงานในคิวหลัก").setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt.setName("note").setDescription("หมายเหตุส่งต่อ เช่น ส่ง QA แล้ว / รอ UAT")
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("back")
+      .setDescription("ดึงงานจากหมวดรอตรวจกลับเข้าคิวหลัก (เช่น เทสไม่ผ่าน)")
+      .addIntegerOption((opt) =>
+        opt.setName("index").setDescription("ลำดับในหมวดรอตรวจ (ดูจาก C1, C2...)").setRequired(true).setMinValue(1)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName("rank").setDescription("ลำดับในคิวหลัก (ค่าเริ่มต้นคือ 1 = ทำทันที)").setMinValue(1)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
       .setName("done")
-      .setDescription("ปิดงานที่ทำเสร็จแล้ว (ค่าเริ่มต้นคือลำดับ 1)")
+      .setDescription("ปิดงานถาวร (ค่าเริ่มต้นคือลำดับ 1 ในคิวหลัก)")
       .addIntegerOption((opt) =>
         opt.setName("rank").setDescription("ลำดับงานที่เสร็จแล้ว").setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("from")
+          .setDescription("เลือกหมวดของงาน")
+          .addChoices(
+            { name: "คิวหลัก", value: "active" },
+            { name: "รอตรวจ", value: "check" }
+          )
       )
   )
   .addSubcommand((sub) =>
     sub
       .setName("remove")
-      .setDescription("นำงานออกจากลำดับ")
+      .setDescription("นำงานออกจากรายการ")
       .addIntegerOption((opt) =>
         opt.setName("rank").setDescription("ลำดับงานที่จะเอาออก").setRequired(true).setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("from")
+          .setDescription("เลือกหมวดของงาน")
+          .addChoices(
+            { name: "คิวหลัก", value: "active" },
+            { name: "รอตรวจ", value: "check" }
+          )
       )
   )
   .toJSON();
@@ -142,7 +183,7 @@ function deleteTask(id) {
 
 function sortActiveTasks(tasks = []) {
   return [...tasks]
-    .filter((t) => t.status !== "done")
+    .filter((t) => t.status === "doing" || t.status === "queued")
     .sort(
       (a, b) =>
         (a.status === "doing" ? 0 : 1) - (b.status === "doing" ? 0 : 1) ||
@@ -151,37 +192,67 @@ function sortActiveTasks(tasks = []) {
     );
 }
 
+function sortCheckTasks(tasks = []) {
+  return [...tasks]
+    .filter((t) => t.status === "check")
+    .sort(
+      (a, b) =>
+        (b.updatedAt || "").localeCompare(a.updatedAt || "") ||
+        Number(b.id) - Number(a.id)
+    );
+}
+
+function formatTaskLine(task, prefix) {
+  const keyTag = task.jiraKey
+    ? ` \`${task.jiraKey}\``
+    : task.kind === "insert"
+      ? " `[งานแทรก]`"
+      : "";
+  const dueTag = task.dueDate ? ` · กำหนด ${task.dueDate}` : "";
+  const noteLine = task.note ? `\n> ${task.note}` : "";
+  return `${prefix}${keyTag} ${task.title}${dueTag}${noteLine}`;
+}
+
 function buildOrderEmbed(tasks, heading = "ลำดับงานปัจจุบัน") {
   const active = sortActiveTasks(tasks);
+  const checking = sortCheckTasks(tasks);
+
   const embed = new EmbedBuilder()
     .setTitle(heading)
     .setColor(0x0b7a75)
     .setTimestamp();
 
-  if (!active.length) {
+  if (!active.length && !checking.length) {
     embed.setDescription("ยังไม่มีงานในลำดับ");
     return embed;
   }
 
-  const lines = active.map((task, idx) => {
-    const rank = idx + 1;
-    const prefix = rank === 1 ? `**#${rank} [กำลังทำ]**` : `**#${rank}**`;
-    const keyTag = task.jiraKey
-      ? ` \`${task.jiraKey}\``
-      : task.kind === "insert"
-        ? " `[งานแทรก]`"
-        : "";
-    const dueTag = task.dueDate ? ` · กำหนด ${task.dueDate}` : "";
-    const noteLine = task.note ? `\n> ${task.note}` : "";
-    return `${prefix}${keyTag} ${task.title}${dueTag}${noteLine}`;
-  });
+  if (active.length) {
+    const lines = active.map((task, idx) => {
+      const rank = idx + 1;
+      const prefix = rank === 1 ? `**#${rank} [กำลังทำ]**` : `**#${rank}**`;
+      return formatTaskLine(task, prefix);
+    });
+    embed.setDescription(lines.join("\n\n"));
+  } else {
+    embed.setDescription("ไม่มีงานค้างในคิวหลัก");
+  }
 
-  embed.setDescription(lines.join("\n\n"));
-  embed.setFooter({ text: `ทั้งหมด ${active.length} งาน` });
+  if (checking.length) {
+    const checkLines = checking.map((task, idx) =>
+      formatTaskLine(task, `**C${idx + 1}**`)
+    );
+    embed.addFields({
+      name: `รอตรวจ (${checking.length})`,
+      value: checkLines.join("\n\n").slice(0, 1024),
+    });
+  }
+
+  const footerParts = [`คิวหลัก ${active.length} งาน`];
+  if (checking.length) footerParts.push(`รอตรวจ ${checking.length} งาน`);
+  embed.setFooter({ text: footerParts.join(" · ") });
   return embed;
 }
-
-let jiraRefreshPromise = null;
 
 async function refreshJiraCache(timeoutMs = 10_000) {
   if (jiraRefreshPromise) return jiraRefreshPromise;
@@ -207,7 +278,6 @@ async function getCachedJiraIssues({ fast = false } = {}) {
     return jiraCache.issues;
   }
   if (fast && jiraCache.issues.length) {
-    // ตอบทันทีจาก cache แล้วค่อยรีเฟรชเบื้องหลัง ไม่ให้เกิน timeout 3 วิของ Discord
     refreshJiraCache();
     return jiraCache.issues;
   }
@@ -316,34 +386,73 @@ async function handleWoCommand(interaction) {
       });
     }
 
-    if (sub === "done") {
+    if (sub === "check") {
       const rank = interaction.options.getInteger("rank") || 1;
+      const note = interaction.options.getString("note")?.trim();
       const board = await getBoard();
       const active = sortActiveTasks(board.tasks);
       const target = active[rank - 1];
       if (!target) {
-        return interaction.editReply(`ไม่พบงานลำดับ #${rank}`);
+        return interaction.editReply(`ไม่พบงานลำดับ #${rank} ในคิวหลัก`);
+      }
+      const patch = { status: "check", ...(note ? { note } : {}) };
+      const res = await updateTask(target.id, patch);
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `ส่งต่อ #${rank} (${target.jiraKey || target.title}) ไปหมวดรอตรวจแล้ว`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+
+    if (sub === "back") {
+      const index = interaction.options.getInteger("index", true);
+      const rank = interaction.options.getInteger("rank") || 1;
+      const board = await getBoard();
+      const checking = sortCheckTasks(board.tasks);
+      const target = checking[index - 1];
+      if (!target) {
+        return interaction.editReply(`ไม่พบงาน C${index} ในหมวดรอตรวจ`);
+      }
+      const res = await updateTask(target.id, { status: "doing", rank });
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `ดึง C${index} (${target.jiraKey || target.title}) กลับเข้าคิวลำดับ #${rank} แล้ว`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+
+    if (sub === "done") {
+      const rank = interaction.options.getInteger("rank") || 1;
+      const from = interaction.options.getString("from") || "active";
+      const board = await getBoard();
+      const list = from === "check" ? sortCheckTasks(board.tasks) : sortActiveTasks(board.tasks);
+      const target = list[rank - 1];
+      const label = from === "check" ? `C${rank}` : `#${rank}`;
+      if (!target) {
+        return interaction.editReply(`ไม่พบงาน ${label}`);
       }
       const res = await updateTask(target.id, { status: "done" });
       const tasks = (res && res.tasks) || (await getBoard()).tasks;
       return interaction.editReply({
-        content: `ปิดงาน #${rank} (${target.jiraKey || target.title}) เรียบร้อย`,
+        content: `ปิดงาน ${label} (${target.jiraKey || target.title}) เรียบร้อย`,
         embeds: [buildOrderEmbed(tasks)],
       });
     }
 
     if (sub === "remove") {
       const rank = interaction.options.getInteger("rank", true);
+      const from = interaction.options.getString("from") || "active";
       const board = await getBoard();
-      const active = sortActiveTasks(board.tasks);
-      const target = active[rank - 1];
+      const list = from === "check" ? sortCheckTasks(board.tasks) : sortActiveTasks(board.tasks);
+      const target = list[rank - 1];
+      const label = from === "check" ? `C${rank}` : `#${rank}`;
       if (!target) {
-        return interaction.editReply(`ไม่พบงานลำดับ #${rank}`);
+        return interaction.editReply(`ไม่พบงาน ${label}`);
       }
       const res = await deleteTask(target.id);
       const tasks = (res && res.tasks) || (await getBoard()).tasks;
       return interaction.editReply({
-        content: `ลบงาน #${rank} (${target.jiraKey || target.title}) ออกจากลำดับแล้ว`,
+        content: `ลบงาน ${label} (${target.jiraKey || target.title}) ออกจากรายการแล้ว`,
         embeds: [buildOrderEmbed(tasks)],
       });
     }
