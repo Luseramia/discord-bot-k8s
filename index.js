@@ -1,7 +1,7 @@
 require("dotenv").config();
 const { Client, GatewayIntentBits } = require("discord.js");
 const WebSocket = require("ws");
-const { handleWoAutocomplete, handleWoCommand } = require("./work-order");
+const { handleWoAutocomplete, handleWoCommand, warmJiraCache } = require("./work-order");
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN; // รองรับทั้งสองชื่อ
 const testApi =
   process.env.N8N_TEST_API ||
@@ -46,6 +46,7 @@ process.on("SIGINT", () => {
 
 client.on("ready", () => {
   console.log(`Logged in as ${client.user.tag}!`);
+  warmJiraCache();
 });
 
 client.on("messageCreate", async (message) => {

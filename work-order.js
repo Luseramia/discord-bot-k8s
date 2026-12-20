@@ -1,6 +1,8 @@
 const { EmbedBuilder, MessageFlags, SlashCommandBuilder } = require("discord.js");
 
-const API_BASE = (process.env.WORK_ORDER_API_BASE || "https://jira-due.tarchunk.win").replace(/\/+$/, "");
+const API_BASE = (
+  process.env.WORK_ORDER_API_BASE || "http://jira-due-backend.jira-due.svc.cluster.local:3000"
+).replace(/\/+$/, "");
 const API_KEY = process.env.WORK_ORDER_API_KEY || "";
 const DEFAULT_ASSIGNEE = process.env.WORK_ORDER_ASSIGNEE || "ต้าต้า";
 const ALLOWED_USER_ID = process.env.WORK_ORDER_ALLOWED_USER_ID || "436143316950581259";
@@ -79,14 +81,19 @@ const woCommand = new SlashCommandBuilder()
   .toJSON();
 
 async function request(path, options = {}) {
+  const { timeoutMs = 10_000, ...fetchOptions } = options;
   const headers = {
     Accept: "application/json",
-    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(fetchOptions.body ? { "Content-Type": "application/json" } : {}),
     ...(API_KEY ? { "X-API-Key": API_KEY } : {}),
-    ...options.headers,
+    ...fetchOptions.headers,
   };
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...fetchOptions,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   const text = await res.text();
   if (!res.ok) {
     let message = text || res.statusText;
@@ -101,9 +108,9 @@ async function request(path, options = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-function getBoard(assignee = DEFAULT_ASSIGNEE) {
+function getBoard(assignee = DEFAULT_ASSIGNEE, options = {}) {
   const qs = new URLSearchParams({ assignee });
-  return request(`/api/work-order/board?${qs}`);
+  return request(`/api/work-order/board?${qs}`, options);
 }
 
 function addTask(payload) {
@@ -174,14 +181,41 @@ function buildOrderEmbed(tasks, heading = "ลำดับงานปัจจ�
   return embed;
 }
 
-async function getCachedJiraIssues() {
-  if (Date.now() - jiraCache.at < 30_000 && jiraCache.issues.length) {
+let jiraRefreshPromise = null;
+
+async function refreshJiraCache(timeoutMs = 10_000) {
+  if (jiraRefreshPromise) return jiraRefreshPromise;
+  jiraRefreshPromise = getBoard(DEFAULT_ASSIGNEE, { timeoutMs })
+    .then((board) => {
+      const issues = (board.jira || []).filter((i) => !HIDDEN_STATUSES.has(i.status));
+      jiraCache = { at: Date.now(), issues };
+      return issues;
+    })
+    .catch((err) => {
+      console.error("[wo] Failed to refresh Jira cache:", err.message);
+      return jiraCache.issues;
+    })
+    .finally(() => {
+      jiraRefreshPromise = null;
+    });
+  return jiraRefreshPromise;
+}
+
+async function getCachedJiraIssues({ fast = false } = {}) {
+  const age = Date.now() - jiraCache.at;
+  if (jiraCache.issues.length && age < 60_000) {
     return jiraCache.issues;
   }
-  const board = await getBoard();
-  const issues = (board.jira || []).filter((i) => !HIDDEN_STATUSES.has(i.status));
-  jiraCache = { at: Date.now(), issues };
-  return issues;
+  if (fast && jiraCache.issues.length) {
+    // ตอบทันทีจาก cache แล้วค่อยรีเฟรชเบื้องหลัง ไม่ให้เกิน timeout 3 วิของ Discord
+    refreshJiraCache();
+    return jiraCache.issues;
+  }
+  return refreshJiraCache(fast ? 1800 : 10_000);
+}
+
+function warmJiraCache() {
+  refreshJiraCache();
 }
 
 function isAllowed(interaction) {
@@ -190,14 +224,14 @@ function isAllowed(interaction) {
 
 async function handleWoAutocomplete(interaction) {
   if (interaction.commandName !== "wo" || !isAllowed(interaction)) {
-    return interaction.respond([]);
+    return interaction.respond([]).catch(() => {});
   }
   const focused = interaction.options.getFocused(true);
-  if (focused.name !== "task") return interaction.respond([]);
+  if (focused.name !== "task") return interaction.respond([]).catch(() => {});
 
   try {
     const query = focused.value.trim().toLowerCase();
-    const issues = await getCachedJiraIssues();
+    const issues = await getCachedJiraIssues({ fast: true });
     const matches = issues
       .filter(
         (i) =>
@@ -211,8 +245,9 @@ async function handleWoAutocomplete(interaction) {
         value: i.key,
       }));
     await interaction.respond(matches);
-  } catch {
-    await interaction.respond([]);
+  } catch (err) {
+    console.error("[wo] Autocomplete error:", err.message);
+    await interaction.respond([]).catch(() => {});
   }
 }
 
@@ -319,6 +354,7 @@ async function handleWoCommand(interaction) {
 
 module.exports = {
   woCommand,
+  warmJiraCache,
   handleWoAutocomplete,
   handleWoCommand,
 };
