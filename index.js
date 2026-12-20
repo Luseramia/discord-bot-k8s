@@ -1,6 +1,7 @@
 require("dotenv").config();
 const { Client, GatewayIntentBits } = require("discord.js");
 const WebSocket = require("ws");
+const { handleWoAutocomplete, handleWoCommand } = require("./work-order");
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN; // รองรับทั้งสองชื่อ
 const testApi =
   process.env.N8N_TEST_API ||
@@ -55,7 +56,14 @@ client.on("messageCreate", async (message) => {
 });
 
 client.on("interactionCreate", async (interaction) => {
+  if (interaction.isAutocomplete()) {
+    return handleWoAutocomplete(interaction);
+  }
   if (!interaction.isChatInputCommand()) return;
+
+  if (interaction.commandName === "wo") {
+    return handleWoCommand(interaction);
+  }
 
   if (interaction.commandName === "ping") {
     return interaction.reply("Pong!");

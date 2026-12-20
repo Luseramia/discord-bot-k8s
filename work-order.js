@@ -1,0 +1,324 @@
+const { EmbedBuilder, MessageFlags, SlashCommandBuilder } = require("discord.js");
+
+const API_BASE = (process.env.WORK_ORDER_API_BASE || "https://jira-due.tarchunk.win").replace(/\/+$/, "");
+const API_KEY = process.env.WORK_ORDER_API_KEY || "";
+const DEFAULT_ASSIGNEE = process.env.WORK_ORDER_ASSIGNEE || "ต้าต้า";
+const ALLOWED_USER_ID = process.env.WORK_ORDER_ALLOWED_USER_ID || "436143316950581259";
+
+const HIDDEN_STATUSES = new Set(["CLOSED", "Done"]);
+const JIRA_KEY_RE = /^([A-Z][A-Z0-9]+-\d+)(?:\s+(.+))?$/;
+
+let jiraCache = { at: 0, issues: [] };
+
+const woCommand = new SlashCommandBuilder()
+  .setName("wo")
+  .setDescription("จัดการลำดับงาน (Work Order)")
+  .addSubcommand((sub) =>
+    sub.setName("list").setDescription("ดูลำดับงานปัจจุบัน")
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("add")
+      .setDescription("เพิ่มการ์ด Jira หรือแทรกงานใหม่เข้าลำดับ")
+      .addStringOption((opt) =>
+        opt
+          .setName("task")
+          .setDescription("เลือกการ์ด Jira หรือพิมพ์ชื่องานแทรก")
+          .setRequired(true)
+          .setAutocomplete(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName("rank")
+          .setDescription("ลำดับที่ต้องการแทรก (1 = ทำทันที, ไม่ใส่ = ต่อท้าย)")
+          .setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName("kind")
+          .setDescription("ประเภทงาน")
+          .addChoices(
+            { name: "งานแทรก", value: "insert" },
+            { name: "งานต่อเนื่อง", value: "follow-up" }
+          )
+      )
+      .addStringOption((opt) =>
+        opt.setName("note").setDescription("หมายเหตุสั้นๆ (ไม่บังคับ)")
+      )
+      .addStringOption((opt) =>
+        opt.setName("due").setDescription("กำหนดส่ง รูปแบบ YYYY-MM-DD (ไม่บังคับ)")
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("move")
+      .setDescription("ย้ายลำดับงาน")
+      .addIntegerOption((opt) =>
+        opt.setName("from").setDescription("ลำดับเดิม").setRequired(true).setMinValue(1)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName("to").setDescription("ลำดับใหม่").setRequired(true).setMinValue(1)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("done")
+      .setDescription("ปิดงานที่ทำเสร็จแล้ว (ค่าเริ่มต้นคือลำดับ 1)")
+      .addIntegerOption((opt) =>
+        opt.setName("rank").setDescription("ลำดับงานที่เสร็จแล้ว").setMinValue(1)
+      )
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName("remove")
+      .setDescription("นำงานออกจากลำดับ")
+      .addIntegerOption((opt) =>
+        opt.setName("rank").setDescription("ลำดับงานที่จะเอาออก").setRequired(true).setMinValue(1)
+      )
+  )
+  .toJSON();
+
+async function request(path, options = {}) {
+  const headers = {
+    Accept: "application/json",
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(API_KEY ? { "X-API-Key": API_KEY } : {}),
+    ...options.headers,
+  };
+
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const text = await res.text();
+  if (!res.ok) {
+    let message = text || res.statusText;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.error) message = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(`API ${res.status}: ${message}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+function getBoard(assignee = DEFAULT_ASSIGNEE) {
+  const qs = new URLSearchParams({ assignee });
+  return request(`/api/work-order/board?${qs}`);
+}
+
+function addTask(payload) {
+  return request("/api/work-order/tasks", {
+    method: "POST",
+    body: JSON.stringify({ assigneeName: DEFAULT_ASSIGNEE, ...payload }),
+  });
+}
+
+function reorderTasks({ id, fromRank, toRank, assigneeName = DEFAULT_ASSIGNEE }) {
+  return request("/api/work-order/tasks/reorder", {
+    method: "POST",
+    body: JSON.stringify({ assigneeName, id, fromRank, toRank }),
+  });
+}
+
+function updateTask(id, patch) {
+  return request(`/api/work-order/tasks/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+function deleteTask(id) {
+  return request(`/api/work-order/tasks/${id}`, {
+    method: "DELETE",
+  });
+}
+
+function sortActiveTasks(tasks = []) {
+  return [...tasks]
+    .filter((t) => t.status !== "done")
+    .sort(
+      (a, b) =>
+        (a.status === "doing" ? 0 : 1) - (b.status === "doing" ? 0 : 1) ||
+        a.position - b.position ||
+        Number(a.id) - Number(b.id)
+    );
+}
+
+function buildOrderEmbed(tasks, heading = "ลำดับงานปัจจุบัน") {
+  const active = sortActiveTasks(tasks);
+  const embed = new EmbedBuilder()
+    .setTitle(heading)
+    .setColor(0x0b7a75)
+    .setTimestamp();
+
+  if (!active.length) {
+    embed.setDescription("ยังไม่มีงานในลำดับ");
+    return embed;
+  }
+
+  const lines = active.map((task, idx) => {
+    const rank = idx + 1;
+    const prefix = rank === 1 ? `**#${rank} [กำลังทำ]**` : `**#${rank}**`;
+    const keyTag = task.jiraKey
+      ? ` \`${task.jiraKey}\``
+      : task.kind === "insert"
+        ? " `[งานแทรก]`"
+        : "";
+    const dueTag = task.dueDate ? ` · กำหนด ${task.dueDate}` : "";
+    const noteLine = task.note ? `\n> ${task.note}` : "";
+    return `${prefix}${keyTag} ${task.title}${dueTag}${noteLine}`;
+  });
+
+  embed.setDescription(lines.join("\n\n"));
+  embed.setFooter({ text: `ทั้งหมด ${active.length} งาน` });
+  return embed;
+}
+
+async function getCachedJiraIssues() {
+  if (Date.now() - jiraCache.at < 30_000 && jiraCache.issues.length) {
+    return jiraCache.issues;
+  }
+  const board = await getBoard();
+  const issues = (board.jira || []).filter((i) => !HIDDEN_STATUSES.has(i.status));
+  jiraCache = { at: Date.now(), issues };
+  return issues;
+}
+
+function isAllowed(interaction) {
+  return !ALLOWED_USER_ID || interaction.user.id === ALLOWED_USER_ID;
+}
+
+async function handleWoAutocomplete(interaction) {
+  if (interaction.commandName !== "wo" || !isAllowed(interaction)) {
+    return interaction.respond([]);
+  }
+  const focused = interaction.options.getFocused(true);
+  if (focused.name !== "task") return interaction.respond([]);
+
+  try {
+    const query = focused.value.trim().toLowerCase();
+    const issues = await getCachedJiraIssues();
+    const matches = issues
+      .filter(
+        (i) =>
+          !query ||
+          i.key.toLowerCase().includes(query) ||
+          i.summary.toLowerCase().includes(query)
+      )
+      .slice(0, 25)
+      .map((i) => ({
+        name: `${i.key} — ${i.summary}`.slice(0, 100),
+        value: i.key,
+      }));
+    await interaction.respond(matches);
+  } catch {
+    await interaction.respond([]);
+  }
+}
+
+async function handleWoCommand(interaction) {
+  if (!isAllowed(interaction)) {
+    return interaction.reply({
+      content: "ไม่มีสิทธิ์ใช้งานคำสั่งนี้",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  const sub = interaction.options.getSubcommand();
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  try {
+    if (sub === "list") {
+      const board = await getBoard();
+      return interaction.editReply({ embeds: [buildOrderEmbed(board.tasks)] });
+    }
+
+    if (sub === "add") {
+      const rawTask = interaction.options.getString("task", true).trim();
+      const rank = interaction.options.getInteger("rank");
+      const kind = interaction.options.getString("kind") || "insert";
+      const note = interaction.options.getString("note")?.trim() || undefined;
+      const dueDate = interaction.options.getString("due")?.trim() || undefined;
+
+      const match = rawTask.match(JIRA_KEY_RE);
+      let jiraKey;
+      let title = rawTask;
+
+      if (match) {
+        jiraKey = match[1];
+        if (match[2]) {
+          title = match[2].trim();
+        } else {
+          const issues = await getCachedJiraIssues().catch(() => []);
+          const found = issues.find((i) => i.key === jiraKey);
+          title = found ? found.summary : jiraKey;
+        }
+      }
+
+      const res = await addTask({
+        title,
+        jiraKey,
+        note,
+        dueDate,
+        kind,
+        ...(rank ? { rank } : {}),
+      });
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `เพิ่มงานเรียบร้อย${rank ? ` (ลำดับ #${rank})` : ""}`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+
+    if (sub === "move") {
+      const fromRank = interaction.options.getInteger("from", true);
+      const toRank = interaction.options.getInteger("to", true);
+      const res = await reorderTasks({ fromRank, toRank });
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `ย้ายลำดับ #${fromRank} → #${toRank} เรียบร้อย`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+
+    if (sub === "done") {
+      const rank = interaction.options.getInteger("rank") || 1;
+      const board = await getBoard();
+      const active = sortActiveTasks(board.tasks);
+      const target = active[rank - 1];
+      if (!target) {
+        return interaction.editReply(`ไม่พบงานลำดับ #${rank}`);
+      }
+      const res = await updateTask(target.id, { status: "done" });
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `ปิดงาน #${rank} (${target.jiraKey || target.title}) เรียบร้อย`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+
+    if (sub === "remove") {
+      const rank = interaction.options.getInteger("rank", true);
+      const board = await getBoard();
+      const active = sortActiveTasks(board.tasks);
+      const target = active[rank - 1];
+      if (!target) {
+        return interaction.editReply(`ไม่พบงานลำดับ #${rank}`);
+      }
+      const res = await deleteTask(target.id);
+      const tasks = (res && res.tasks) || (await getBoard()).tasks;
+      return interaction.editReply({
+        content: `ลบงาน #${rank} (${target.jiraKey || target.title}) ออกจากลำดับแล้ว`,
+        embeds: [buildOrderEmbed(tasks)],
+      });
+    }
+  } catch (error) {
+    return interaction.editReply(`เกิดข้อผิดพลาด: ${error.message}`);
+  }
+}
+
+module.exports = {
+  woCommand,
+  handleWoAutocomplete,
+  handleWoCommand,
+};

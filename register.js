@@ -1,5 +1,6 @@
 const { REST, Routes } = require("discord.js");
 const dotenv = require("dotenv");
+const { woCommand } = require("./work-order");
 
 dotenv.config();
 
@@ -117,12 +118,36 @@ const commands = [
       },
     ],
   },
+  woCommand,
 ];
 
-const rest = new REST({ version: "10" }).setToken(process.env.TOKEN);
+const rest = new REST({ version: "10" }).setToken(
+  process.env.DISCORD_TOKEN || process.env.TOKEN
+);
+const isClear = process.argv.includes("--clear");
 
 (async () => {
   try {
+    if (isClear) {
+      console.log("Clearing global and guild application (/) commands...");
+      await rest.put(Routes.applicationCommands(process.env.ClientID), {
+        body: [],
+      });
+      console.log("Cleared global commands.");
+
+      if (process.env.GuildID) {
+        await rest.put(
+          Routes.applicationGuildCommands(
+            process.env.ClientID,
+            process.env.GuildID
+          ),
+          { body: [] }
+        );
+        console.log(`Cleared guild commands (${process.env.GuildID}).`);
+      }
+      return;
+    }
+
     console.log("Started refreshing application (/) commands.");
 
     // await rest.put(Routes.applicationCommands(process.env.ClientID), { body: commands });
@@ -133,9 +158,6 @@ const rest = new REST({ version: "10" }).setToken(process.env.TOKEN);
       ),
       { body: commands }
     );
-    // await rest.put(Routes.applicationCommands(process.env.ClientID), {
-    //   body: [],
-    // });
     console.log("Successfully reloaded application (/) commands.");
   } catch (error) {
     console.error(error);
