@@ -140,7 +140,11 @@ async function request(path, options = {}) {
     let message = text || res.statusText;
     try {
       const parsed = JSON.parse(text);
-      if (parsed && parsed.error) message = parsed.error;
+      if (parsed) {
+        const msg = Array.isArray(parsed.message) ? parsed.message.join(", ") : parsed.message;
+        if (msg) message = msg;
+        else if (parsed.error) message = parsed.error;
+      }
     } catch {
       // keep raw text
     }
