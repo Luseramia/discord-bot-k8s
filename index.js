@@ -2,6 +2,7 @@ require("dotenv").config();
 const { Client, GatewayIntentBits } = require("discord.js");
 const WebSocket = require("ws");
 const { handleWoAutocomplete, handleWoCommand, warmJiraCache } = require("./work-order");
+const { handleAskButton, handleAskCommand, handleAskMessage, isAskButton } = require("./ask");
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN; // รองรับทั้งสองชื่อ
 const testApi =
   process.env.N8N_TEST_API ||
@@ -54,13 +55,21 @@ client.on("messageCreate", async (message) => {
   // เราจะดีบักแค่คำสั่งนี้เท่านั้น
   // console.log("ข้อความล่าสุด:", message.content);
   // console.log("Message ID:", message.id);
+  await handleAskMessage(message);
 });
 
 client.on("interactionCreate", async (interaction) => {
   if (interaction.isAutocomplete()) {
     return handleWoAutocomplete(interaction);
   }
+  if (isAskButton(interaction)) {
+    return handleAskButton(interaction);
+  }
   if (!interaction.isChatInputCommand()) return;
+
+  if (interaction.commandName === "ask") {
+    return handleAskCommand(interaction);
+  }
 
   if (interaction.commandName === "wo") {
     return handleWoCommand(interaction);
