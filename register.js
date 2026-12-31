@@ -2,6 +2,7 @@ const { REST, Routes } = require("discord.js");
 const dotenv = require("dotenv");
 const { woCommand } = require("./work-order");
 const { askCommand } = require("./ask");
+const { ideaCommand, nextCommand } = require("./side-order");
 
 dotenv.config();
 
@@ -121,6 +122,8 @@ const commands = [
   },
   woCommand,
   askCommand,
+  ideaCommand,
+  nextCommand,
 ];
 
 const rest = new REST({ version: "10" }).setToken(

@@ -3,6 +3,12 @@ const { Client, GatewayIntentBits } = require("discord.js");
 const WebSocket = require("ws");
 const { handleWoAutocomplete, handleWoCommand, warmJiraCache } = require("./work-order");
 const { handleAskButton, handleAskCommand, handleAskMessage, isAskButton } = require("./ask");
+const {
+  handleIdeaCommand,
+  handleNextCommand,
+  handleSideOrderButton,
+  isSideOrderButton,
+} = require("./side-order");
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN; // รองรับทั้งสองชื่อ
 const testApi =
   process.env.N8N_TEST_API ||
@@ -65,6 +71,9 @@ client.on("interactionCreate", async (interaction) => {
   if (isAskButton(interaction)) {
     return handleAskButton(interaction);
   }
+  if (isSideOrderButton(interaction)) {
+    return handleSideOrderButton(interaction);
+  }
   if (!interaction.isChatInputCommand()) return;
 
   if (interaction.commandName === "ask") {
@@ -73,6 +82,14 @@ client.on("interactionCreate", async (interaction) => {
 
   if (interaction.commandName === "wo") {
     return handleWoCommand(interaction);
+  }
+
+  if (interaction.commandName === "idea") {
+    return handleIdeaCommand(interaction);
+  }
+
+  if (interaction.commandName === "next") {
+    return handleNextCommand(interaction);
   }
 
   if (interaction.commandName === "ping") {
